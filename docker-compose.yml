@@ -1,0 +1,13 @@
+services:
+  relay:
+    build: .
+    environment:
+      PORT: "8080"
+      RELAY_SECRET: "${RELAY_SECRET}"
+    ports:
+      - "8080"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
