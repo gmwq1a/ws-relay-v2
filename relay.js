@@ -1,7 +1,7 @@
-// relay.js v2 (hardened). Based on the Lingguang version of 2026-12-09.
-// Env: RELAY_SECRET (required), PORT, DAILY_LIMIT_GB (default 0.3, UTC day, 0 = off),
-// MAX_CONNS_PER_IP (default 5), MAX_CONNS_TOTAL (default 20), TRUST_PROXY=1 (use last X-Forwarded-For hop),
-// IDLE_SECONDS (default 300), BLOCKED_PORTS (comma list, default mail/smb/etc.)
+// relay.js v3 (hardened, pre-handshake rejects). Based on v2 of 2026-12-09.
+// Same env as v2. Difference: key/cap/target checks happen at HTTP upgrade time and are
+// refused with an HTTP error (no 101) instead of completing the WS handshake first.
+// The private-IP check still needs DNS, so it runs before handleUpgrade too (no 101 for blocked hosts).
 const http = require('http');
 const net = require('net');
 const dns = require('dns');
@@ -72,31 +72,56 @@ function secretOk(s) {
 }
 
 const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
-const wss = new WebSocketServer({ server, maxPayload: 4 * 1024 * 1024 });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
 
-wss.on('connection', (ws, req) => {
+function refuse(socket, code, msg) {
+  try { socket.write(`HTTP/1.1 ${code} ${msg}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch (_) {}
+  try { socket.destroy(); } catch (_) {}
+}
+
+server.on('upgrade', (req, socket) => {
   rollDay();
   const src = srcOf(req);
-  if (banned(src)) { ws.terminate(); return; }
+  if (banned(src)) { log(`REJECT src=${src} reason=banned`); return refuse(socket, 403, 'Forbidden'); }
   const parts = req.url.split('/').filter(Boolean);
   if (parts.length !== 2 || !secretOk(parts[0])) {
-    bump(src); log(`REJECT src=${src} reason=bad_key_or_path`); ws.terminate(); return;
+    bump(src); log(`REJECT src=${src} reason=bad_key_or_path`); return refuse(socket, 403, 'Forbidden');
   }
-  if (overDaily()) { log(`REJECT src=${src} reason=daily_cap used=${dayBytes}`); ws.close(); return; }
-  if (total >= MAX_TOTAL) { log(`REJECT src=${src} reason=total_conns max=${MAX_TOTAL}`); ws.close(); return; }
-  if (MAX_PER_IP > 0 && (perIp.get(src) || 0) >= MAX_PER_IP) { log(`REJECT src=${src} reason=ip_conns max=${MAX_PER_IP}`); ws.close(); return; }
+  if (overDaily()) { log(`REJECT src=${src} reason=daily_cap used=${dayBytes}`); return refuse(socket, 503, 'Service Unavailable'); }
+  if (total >= MAX_TOTAL) { log(`REJECT src=${src} reason=total_conns max=${MAX_TOTAL}`); return refuse(socket, 429, 'Too Many Requests'); }
+  if (MAX_PER_IP > 0 && (perIp.get(src) || 0) >= MAX_PER_IP) { log(`REJECT src=${src} reason=ip_conns max=${MAX_PER_IP}`); return refuse(socket, 429, 'Too Many Requests'); }
   let host, port;
   const idx = parts[1].lastIndexOf(':');
   host = decodeURIComponent(parts[1].slice(0, idx)); port = parts[1].slice(idx + 1);
-  if (idx < 1 || !/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535 || host.length > 253) { log(`REJECT src=${src} reason=bad_target`); ws.close(); return; }
+  if (idx < 1 || !/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535 || host.length > 253) { log(`REJECT src=${src} reason=bad_target`); return refuse(socket, 403, 'Forbidden'); }
   port = Number(port);
-  if (BLOCKED_PORTS.has(port)) { log(`REJECT src=${src} reason=blocked_port target=${host}:${port}`); ws.close(); return; }
+  if (BLOCKED_PORTS.has(port)) { log(`REJECT src=${src} reason=blocked_port target=${host}:${port}`); return refuse(socket, 403, 'Forbidden'); }
 
+  // count at upgrade time so simultaneous handshakes cannot race past the caps
   total++; perIp.set(src, (perIp.get(src) || 0) + 1);
+  let released = false;
+  const release = () => {
+    if (released) return; released = true;
+    total--; const n = (perIp.get(src) || 1) - 1; if (n <= 0) perIp.delete(src); else perIp.set(src, n);
+  };
+
+  const start = ip => {
+    if (isPrivate(ip)) { log(`REJECT src=${src} reason=private_target target=${host}:${port} ip=${ip}`); release(); return refuse(socket, 403, 'Forbidden'); }
+    wss.handleUpgrade(req, socket, Buffer.alloc(0), ws => {
+      log(`CONNECT src=${src} target=${host}:${port} ip=${ip} conns=${perIp.get(src)} day_used=${dayBytes}`);
+      tunnel(ws, src, host, port, ip, release);
+    });
+  };
+  socket.on('error', () => release());
+  if (net.isIP(host)) start(host);
+  else dns.lookup(host, { all: false }, (err, addr) => { if (err) { log(`DNS_ERR src=${src} host=${host}`); release(); refuse(socket, 502, 'Bad Gateway'); } else start(addr); });
+});
+
+function tunnel(ws, src, host, port, ip, release) {
   let up = 0, down = 0, done = false, sock = null, idle;
   const finish = () => {
     if (done) return; done = true; clearTimeout(idle);
-    total--; const n = (perIp.get(src) || 1) - 1; if (n <= 0) perIp.delete(src); else perIp.set(src, n);
+    release();
     log(`CLOSE src=${src} target=${host}:${port} up=${up} down=${down} day_used=${dayBytes}`);
     try { ws.terminate(); } catch (_) {} try { sock && sock.destroy(); } catch (_) {}
   };
@@ -104,37 +129,23 @@ wss.on('connection', (ws, req) => {
   touch();
   ws.on('close', finish); ws.on('error', finish);
 
-  // resolve first, refuse private/internal addresses, then connect to the resolved IP
-  const connect = ip => {
-    if (done) return;
-    if (isPrivate(ip)) { log(`REJECT src=${src} reason=private_target target=${host}:${port} ip=${ip}`); finish(); return; }
-    log(`CONNECT src=${src} target=${host}:${port} ip=${ip} conns=${perIp.get(src)} day_used=${dayBytes}`);
-    sock = net.connect({ host: ip, port });
-    sock.setNoDelay(true);
-    sock.on('connect', () => {});
-    sock.on('data', d => {
-      touch(); down += d.length; dayBytes += d.length;
-      if (overDaily()) { log(`CUT src=${src} reason=daily_cap`); finish(); return; }
-      if (ws.readyState !== 1) return;
-      ws.send(d, { binary: true });
-      if (ws.bufferedAmount > 1024 * 1024) { sock.pause(); const t = setInterval(() => { if (done) return clearInterval(t); if (ws.bufferedAmount < 256 * 1024) { clearInterval(t); sock.resume(); } }, 50); }
-    });
-    sock.on('error', e => { log(`TARGET_ERR src=${src} target=${host}:${port} ${e.code || ''}`); finish(); });
-    sock.on('close', finish);
-    sock.setTimeout(0);
-    ws.on('message', d => {
-      touch(); up += d.length; dayBytes += d.length;
-      if (overDaily()) { log(`CUT src=${src} reason=daily_cap`); finish(); return; }
-      if (!sock.write(d)) { ws.pause && ws.pause(); sock.once('drain', () => ws.resume && ws.resume()); }
-    });
-  };
-  // buffer client frames that arrive before the target socket exists
-  const early = [];
-  const holder = d => early.push(d);
-  ws.on('message', holder);
-  const ready = ip => { ws.off('message', holder); connect(ip); const s = sock; if (s) for (const d of early) { up += d.length; dayBytes += d.length; s.write(d); } };
-  if (net.isIP(host)) ready(host);
-  else dns.lookup(host, { all: false }, (err, addr) => { if (err) { log(`DNS_ERR src=${src} host=${host}`); finish(); } else ready(addr); });
-});
+  sock = net.connect({ host: ip, port });
+  sock.setNoDelay(true);
+  sock.on('data', d => {
+    touch(); down += d.length; dayBytes += d.length;
+    if (overDaily()) { log(`CUT src=${src} reason=daily_cap`); finish(); return; }
+    if (ws.readyState !== 1) return;
+    ws.send(d, { binary: true });
+    if (ws.bufferedAmount > 1024 * 1024) { sock.pause(); const t = setInterval(() => { if (done) return clearInterval(t); if (ws.bufferedAmount < 256 * 1024) { clearInterval(t); sock.resume(); } }, 50); }
+  });
+  sock.on('error', e => { log(`TARGET_ERR src=${src} target=${host}:${port} ${e.code || ''}`); finish(); });
+  sock.on('close', finish);
+  sock.setTimeout(0);
+  ws.on('message', d => {
+    touch(); up += d.length; dayBytes += d.length;
+    if (overDaily()) { log(`CUT src=${src} reason=daily_cap`); finish(); return; }
+    if (!sock.write(d)) { ws.pause && ws.pause(); sock.once('drain', () => ws.resume && ws.resume()); }
+  });
+}
 
-server.listen(PORT, () => log(`relay v2 listening :${PORT} daily_cap=${DAILY_LIMIT_BYTES}B per_ip=${MAX_PER_IP} total=${MAX_TOTAL} idle=${IDLE_MS}ms trust_proxy=${TRUST_PROXY}`));
+server.listen(PORT, () => log(`relay v3 listening :${PORT} daily_cap=${DAILY_LIMIT_BYTES}B per_ip=${MAX_PER_IP} total=${MAX_TOTAL} idle=${IDLE_MS}ms trust_proxy=${TRUST_PROXY}`));
